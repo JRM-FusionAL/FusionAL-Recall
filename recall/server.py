@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
+import sys
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -23,7 +25,7 @@ DB_PATH = os.getenv("RECALL_DB_PATH", "./recall.db")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
 DEFAULT_TIER = os.getenv("DEFAULT_TIER", "personal")
 SOLVED_ISSUES_PATH = os.getenv("SOLVED_ISSUES_PATH", None)
-HOST = os.getenv("RECALL_HOST", "0.0.0.0")
+HOST = os.getenv("RECALL_HOST", "127.0.0.1")
 PORT = int(os.getenv("RECALL_PORT", "8107"))
 NOTION_TOKEN = os.getenv("NOTION_TOKEN")
 NOTION_DATA_SOURCE_ID = os.getenv(
@@ -281,10 +283,84 @@ async def health_check(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "service": "fusional-recall", "port": PORT})
 
 
+class ApiKeyMiddleware:
+    """Pure-ASGI shared-secret gate for every HTTP request.
+
+    Accepts ``Authorization: Bearer <key>`` or ``X-API-Key: <key>``. Anything
+    else gets a 401 JSON response before the request reaches FastMCP, so no
+    tool, DB, embedding or Notion code can run. Lifespan scopes pass through.
+    """
+
+    def __init__(self, app, api_key: str) -> None:
+        if not api_key:
+            raise ValueError("ApiKeyMiddleware requires a non-empty api_key")
+        self.app = app
+        self._key = api_key.encode("utf-8")
+
+    def _authorized(self, scope) -> bool:
+        presented: list[bytes] = []
+        for name, value in scope.get("headers", []):
+            if name == b"x-api-key":
+                presented.append(value.strip())
+            elif name == b"authorization":
+                scheme, _, token = value.partition(b" ")
+                if scheme.lower() == b"bearer":
+                    presented.append(token.strip())
+        # Check every candidate (no early exit on the first match) in constant time.
+        ok = False
+        for cand in presented:
+            ok |= hmac.compare_digest(cand, self._key)
+        return ok
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "lifespan":
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] == "http" and self._authorized(scope):
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        response = JSONResponse(
+            {"error": "unauthorized"},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+        await response(scope, receive, send)
+
+
+def get_api_key() -> str:
+    """Return RECALL_API_KEY, or exit with a clear error if unset/empty."""
+    key = os.getenv("RECALL_API_KEY", "").strip()
+    if not key:
+        sys.exit(
+            "FATAL: RECALL_API_KEY is not set. Recall's HTTP server requires a "
+            "shared secret on every request; set RECALL_API_KEY to a long random "
+            "value and send it as 'Authorization: Bearer <key>' or 'X-API-Key: <key>'."
+        )
+    return key
+
+
+def build_http_app(api_key: str):
+    """The streamable-HTTP ASGI app with the API-key gate in front of it."""
+    starlette_app = app.streamable_http_app()
+    starlette_app.add_middleware(ApiKeyMiddleware, api_key=api_key)
+    return starlette_app
+
+
 def main() -> None:  # pragma: no cover
+    api_key = get_api_key()  # fail closed before touching DB or Notion
     _on_startup()
     _start_sync_thread()
-    app.run(transport="streamable-http")
+    import uvicorn
+
+    uvicorn.run(
+        build_http_app(api_key),
+        host=app.settings.host,
+        port=app.settings.port,
+        log_level=app.settings.log_level.lower(),
+    )
 
 
 if __name__ == "__main__":

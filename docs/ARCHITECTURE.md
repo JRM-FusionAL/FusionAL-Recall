@@ -215,7 +215,8 @@ GitHub Actions workflow (`.github/workflows/ci.yml`):
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `RECALL_HOST` | `0.0.0.0` | MCP server bind address |
+| `RECALL_API_KEY` | (required) | Shared secret; send as `Authorization: Bearer` or `X-API-Key` |
+| `RECALL_HOST` | `127.0.0.1` | MCP server bind address |
 | `RECALL_PORT` | `8107` | MCP server port |
 | `RECALL_DB_PATH` | `./recall.db` | SQLite database file path |
 | `EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Sentence-transformers model name |
