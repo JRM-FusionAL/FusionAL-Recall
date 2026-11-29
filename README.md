@@ -49,9 +49,13 @@ CREATE TABLE issues (
 ### Start the Server
 
 ```bash
-python -m recall.server
-# Listens on 0.0.0.0:8107
+RECALL_API_KEY=<long-random-secret> python -m recall.server
+# Listens on 127.0.0.1:8107 (set RECALL_HOST to change)
 ```
+
+`RECALL_API_KEY` is required: the server exits at startup without it. Every HTTP
+request must send the key as `Authorization: Bearer <key>` or `X-API-Key: <key>`;
+otherwise it gets `401` and no tool runs. The only exemption is exact `GET /health`, which returns `{"status":"ok"}`.
 
 On first run, the server:
 1. Reads SOLVED-ISSUES.md (path from SOLVED_ISSUES_PATH env var)
@@ -163,7 +167,8 @@ Tests validate:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `RECALL_HOST` | `0.0.0.0` | MCP server bind address |
+| `RECALL_API_KEY` | (required) | Shared secret required on every HTTP request |
+| `RECALL_HOST` | `127.0.0.1` | MCP server bind address |
 | `RECALL_PORT` | `8107` | MCP server port |
 | `RECALL_DB_PATH` | `./recall.db` | SQLite database file |
 | `EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | sentence-transformers model |

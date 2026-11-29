@@ -419,3 +419,178 @@ class TestServerTools:
             assert len(results) == 3
         finally:
             self._reset_singletons()
+
+
+# ---------------------------------------------------------------------------
+# Owner-only HTTP auth (RECALL_API_KEY) — exercises the real ASGI app
+# ---------------------------------------------------------------------------
+
+API_KEY = "test-owner-key-0123456789"
+_MCP_HEADERS = {
+    "Accept": "application/json, text/event-stream",
+    "Content-Type": "application/json",
+}
+_INIT = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {},
+        "clientInfo": {"name": "t", "version": "0"},
+    },
+}
+
+
+@pytest.fixture(scope="module")
+def http_client():
+    from starlette.testclient import TestClient
+
+    import recall.server as srv
+
+    # The session manager can only be run once per FastMCP instance, so one
+    # client (and lifespan) is shared by every test in this module section.
+    with TestClient(srv.build_http_app(API_KEY), base_url="http://127.0.0.1:8107") as c:
+        yield c
+
+
+@pytest.fixture()
+def db_spy():
+    """Spy on every singleton accessor an authenticated tool call would hit."""
+    import recall.server as srv
+
+    with patch.object(srv, "get_db") as gdb, patch.object(srv, "get_engine") as geng, \
+            patch.object(srv, "get_notion") as gnot:
+        yield gdb, geng, gnot
+
+
+def _sse_json(resp):
+    """Decode the single JSON-RPC message in an SSE (or plain JSON) response."""
+    import json
+
+    for line in resp.text.splitlines():
+        if line.startswith("data:"):
+            return json.loads(line[5:].strip())
+    return resp.json()
+
+
+def _assert_no_backend_access(db_spy):
+    for m in db_spy:
+        assert m.call_count == 0
+
+
+class TestApiKeyAuth:
+    def test_anonymous_initialize_rejected(self, http_client, db_spy):
+        r = http_client.post("/mcp", json=_INIT, headers=_MCP_HEADERS)
+        assert r.status_code == 401
+        assert r.json() == {"error": "unauthorized"}
+        _assert_no_backend_access(db_spy)
+
+    def test_anonymous_tools_list_rejected(self, http_client, db_spy):
+        body = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+        r = http_client.post("/mcp", json=body, headers=_MCP_HEADERS)
+        assert r.status_code == 401
+        _assert_no_backend_access(db_spy)
+
+    def test_anonymous_tools_call_rejected_and_no_db(self, http_client, db_spy):
+        body = {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "list_recent", "arguments": {"n": 1}},
+        }
+        r = http_client.post("/mcp", json=body, headers=_MCP_HEADERS)
+        assert r.status_code == 401
+        _assert_no_backend_access(db_spy)
+
+    def test_other_paths_and_methods_rejected(self, http_client, db_spy):
+        assert http_client.post("/health").status_code == 401
+        assert http_client.head("/health").status_code == 401
+        assert http_client.get("/health/x").status_code == 401
+        assert http_client.get("/health/").status_code == 401
+        assert http_client.get("/mcp").status_code == 401
+        assert http_client.delete("/mcp").status_code == 401
+        assert http_client.get("/anything/else").status_code == 401
+        _assert_no_backend_access(db_spy)
+
+    def test_health_get_is_open_and_minimal(self, http_client, db_spy):
+        r = http_client.get("/health")
+        assert r.status_code == 200
+        assert r.json() == {"status": "ok"}
+        _assert_no_backend_access(db_spy)
+
+    def test_wrong_key_rejected(self, http_client, db_spy):
+        for hdrs in (
+            {"Authorization": "Bearer wrong"},
+            {"X-API-Key": "wrong"},
+            {"Authorization": f"Basic {API_KEY}"},
+            {"X-API-Key": API_KEY + "x"},
+            {"X-API-Key": ""},
+        ):
+            r = http_client.post("/mcp", json=_INIT, headers={**_MCP_HEADERS, **hdrs})
+            assert r.status_code == 401, hdrs
+        _assert_no_backend_access(db_spy)
+
+    def test_bearer_key_accepted(self, http_client):
+        r = http_client.post(
+            "/mcp", json=_INIT,
+            headers={**_MCP_HEADERS, "Authorization": f"Bearer {API_KEY}"},
+        )
+        assert r.status_code == 200
+        assert _sse_json(r)["result"]["serverInfo"]["name"] == "fusional-recall"
+
+    def test_x_api_key_accepted(self, http_client):
+        r = http_client.post(
+            "/mcp", json=_INIT, headers={**_MCP_HEADERS, "X-API-Key": API_KEY}
+        )
+        assert r.status_code == 200
+        assert _sse_json(r)["result"]["serverInfo"]["name"] == "fusional-recall"
+
+    def test_authenticated_tool_call_reaches_db(self, http_client, db_spy):
+        gdb, _, _ = db_spy
+        gdb.return_value.list_recent_issues.return_value = []
+        auth = {**_MCP_HEADERS, "X-API-Key": API_KEY}
+        init = http_client.post("/mcp", json=_INIT, headers=auth)
+        sid = init.headers["mcp-session-id"]
+        sess = {**auth, "mcp-session-id": sid}
+        http_client.post(
+            "/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            headers=sess,
+        )
+        body = {
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "list_recent", "arguments": {"n": 1}},
+        }
+        # Same session id without the key must still be refused.
+        denied = http_client.post(
+            "/mcp", json=body, headers={**_MCP_HEADERS, "mcp-session-id": sid}
+        )
+        assert denied.status_code == 401
+        assert gdb.call_count == 0
+        r = http_client.post("/mcp", json=body, headers=sess)
+        assert r.status_code == 200
+        assert "error" not in _sse_json(r)
+        assert gdb.call_count == 1
+
+
+class TestApiKeyStartup:
+    def test_http_start_without_key_exits(self, monkeypatch):
+        import recall.server as srv
+
+        monkeypatch.delenv("RECALL_API_KEY", raising=False)
+        with patch.object(srv, "_on_startup") as startup:
+            with pytest.raises(SystemExit) as exc:
+                srv.main()
+        assert "RECALL_API_KEY" in str(exc.value)
+        startup.assert_not_called()
+
+    def test_http_start_with_blank_key_exits(self, monkeypatch):
+        import recall.server as srv
+
+        monkeypatch.setenv("RECALL_API_KEY", "   ")
+        with pytest.raises(SystemExit):
+            srv.main()
+
+    def test_default_host_is_loopback(self, monkeypatch):
+        import recall.server as srv
+
+        src = Path(srv.__file__).read_text()
+        assert 'os.getenv("RECALL_HOST", "127.0.0.1")' in src
