@@ -502,10 +502,19 @@ class TestApiKeyAuth:
         _assert_no_backend_access(db_spy)
 
     def test_other_paths_and_methods_rejected(self, http_client, db_spy):
-        assert http_client.get("/health").status_code == 401
+        assert http_client.post("/health").status_code == 401
+        assert http_client.head("/health").status_code == 401
+        assert http_client.get("/health/x").status_code == 401
+        assert http_client.get("/health/").status_code == 401
         assert http_client.get("/mcp").status_code == 401
         assert http_client.delete("/mcp").status_code == 401
         assert http_client.get("/anything/else").status_code == 401
+        _assert_no_backend_access(db_spy)
+
+    def test_health_get_is_open_and_minimal(self, http_client, db_spy):
+        r = http_client.get("/health")
+        assert r.status_code == 200
+        assert r.json() == {"status": "ok"}
         _assert_no_backend_access(db_spy)
 
     def test_wrong_key_rejected(self, http_client, db_spy):

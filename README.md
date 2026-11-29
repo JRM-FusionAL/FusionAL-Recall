@@ -55,7 +55,7 @@ RECALL_API_KEY=<long-random-secret> python -m recall.server
 
 `RECALL_API_KEY` is required: the server exits at startup without it. Every HTTP
 request must send the key as `Authorization: Bearer <key>` or `X-API-Key: <key>`;
-otherwise it gets `401` and no tool runs. This includes `/health`.
+otherwise it gets `401` and no tool runs. The only exemption is exact `GET /health`, which returns `{"status":"ok"}`.
 
 On first run, the server:
 1. Reads SOLVED-ISSUES.md (path from SOLVED_ISSUES_PATH env var)

@@ -169,7 +169,7 @@ FastMCP v3 API server with lazy singleton initialization (enables test mocking).
 
 | Route | Method | Purpose |
 |---|---|---|
-| `/health` | GET | Health check — returns `{"status": "ok", "service": "fusional-recall", "port": 8107}` |
+| `/health` | GET | Health check — returns `{"status": "ok"}`; the only endpoint exempt from `RECALL_API_KEY` (exact `GET /health`) |
 
 **Singleton lifecycle:**
 

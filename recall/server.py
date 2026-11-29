@@ -280,7 +280,7 @@ from starlette.responses import JSONResponse
 @app.custom_route("/health", methods=["GET"])
 async def health_check(request: Request) -> JSONResponse:
     """Simple health check endpoint for monitoring."""
-    return JSONResponse({"status": "ok", "service": "fusional-recall", "port": PORT})
+    return JSONResponse({"status": "ok"})
 
 
 class ApiKeyMiddleware:
@@ -296,6 +296,11 @@ class ApiKeyMiddleware:
             raise ValueError("ApiKeyMiddleware requires a non-empty api_key")
         self.app = app
         self._key = api_key.encode("utf-8")
+
+    @staticmethod
+    def _is_health_probe(scope) -> bool:
+        """Only GET with the exact path /health skips the key (HUD/compose probes)."""
+        return scope.get("method") == "GET" and scope.get("path") == "/health"
 
     def _authorized(self, scope) -> bool:
         presented: list[bytes] = []
@@ -316,7 +321,9 @@ class ApiKeyMiddleware:
         if scope["type"] == "lifespan":
             await self.app(scope, receive, send)
             return
-        if scope["type"] == "http" and self._authorized(scope):
+        if scope["type"] == "http" and (
+            self._is_health_probe(scope) or self._authorized(scope)
+        ):
             await self.app(scope, receive, send)
             return
         if scope["type"] == "websocket":
