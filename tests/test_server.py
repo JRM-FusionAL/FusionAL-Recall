@@ -326,13 +326,14 @@ class TestServerTools:
         srv.NOTION_TOKEN = getattr(self, "_saved_token", srv.NOTION_TOKEN)
         srv._notion = None
 
-    def test_recall_returns_list(self, populated_db: RecallDB, mock_engine: MagicMock):
+    def test_recall_returns_labeled_text(self, populated_db: RecallDB, mock_engine: MagicMock):
         self._patch_singletons(populated_db, mock_engine)
         try:
             from recall.server import recall
             results = recall("some error about servers")
-            assert isinstance(results, list)
-            assert len(results) <= 5
+            assert isinstance(results, str)
+            assert results.startswith("VERIFIED SOLVED ISSUES")
+            assert results.count("[SI-") <= 5
         finally:
             self._reset_singletons()
 
@@ -341,7 +342,8 @@ class TestServerTools:
         try:
             from recall.server import recall
             results = recall("issue", tier="project")
-            assert all(r["tier"] == "project" for r in results)
+            assert "Tier: project" in results
+            assert "Tier: personal" not in results
         finally:
             self._reset_singletons()
 

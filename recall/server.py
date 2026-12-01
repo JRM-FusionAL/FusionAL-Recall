@@ -85,7 +85,7 @@ def recall(
     query: str,
     tier: Optional[str] = None,
     limit: int = 5,
-) -> list[dict]:
+) -> str:
     """Semantic search over the SOLVED-ISSUES registry.
 
     Args:
@@ -95,13 +95,45 @@ def recall(
         limit: Maximum results to return (default 5).
 
     Returns:
-        List of matching issues ranked by cosine similarity.
+        A labeled text block of matching issues ranked by cosine
+        similarity. The labeled header is deliberate (BRIDGE,
+        arXiv:2611.22179): retrieved rules presented under a labeled
+        header are applied far more reliably than raw records, so
+        matches are rendered as verified fixes to apply, not bare JSON.
     """
     db = get_db()
     engine = get_engine()
     blob = engine.embed(query)
     results = db.search_by_embedding(blob, limit=limit, tier=tier)
-    return [r.model_dump() for r in results]
+    return _render_recall_results(query, results)
+
+
+def _render_recall_results(query: str, results: list) -> str:
+    """Render recall matches as a labeled block for the reading model."""
+    if not results:
+        return (
+            "VERIFIED SOLVED ISSUES \u2014 no match in the registry for "
+            f'"{query}". Diagnose fresh, and log the fix with remember() '
+            "once it is solved."
+        )
+    lines = [
+        "VERIFIED SOLVED ISSUES \u2014 apply the documented fix before re-diagnosing.",
+        f'{len(results)} match(es) for "{query}", ranked by similarity:',
+        "",
+    ]
+    for r in results:
+        lines.append(f"[{r.si_id}] {r.title} (similarity {r.similarity:.2f})")
+        lines.append(f"Symptoms: {r.symptoms}")
+        lines.append(f"Root cause: {r.root_cause}")
+        lines.append(f"Fix: {r.fix}")
+        meta = f"Tier: {r.tier}"
+        if r.tags:
+            meta += f" | Tags: {', '.join(r.tags)}"
+        if r.source:
+            meta += f" | Source: {r.source}"
+        lines.append(meta)
+        lines.append("")
+    return "\n".join(lines).rstrip()
 
 
 @app.tool()
