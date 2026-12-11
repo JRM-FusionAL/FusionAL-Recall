@@ -1,4 +1,4 @@
-"""FusionAL Recall — FastMCP server entry point."""
+"""FusionAL Recall — MCP server entry point."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from dotenv import load_dotenv
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 load_dotenv()
 
@@ -70,14 +70,11 @@ def get_notion():
 
 
 # ------------------------------------------------------------------
-# FastMCP app (v3 API — host/port passed to constructor)
+# MCP app (mcp 2.x API — FastMCP renamed to MCPServer; host/port are
+# serving options, passed to streamable_http_app()/uvicorn, not here)
 # ------------------------------------------------------------------
 
-app = FastMCP(
-    "fusional-recall",
-    host=HOST,
-    port=PORT,
-)
+app = MCPServer("fusional-recall")
 
 
 @app.tool()
@@ -319,7 +316,7 @@ class ApiKeyMiddleware:
     """Pure-ASGI shared-secret gate for every HTTP request.
 
     Accepts ``Authorization: Bearer <key>`` or ``X-API-Key: <key>``. Anything
-    else gets a 401 JSON response before the request reaches FastMCP, so no
+    else gets a 401 JSON response before the request reaches the MCP app, so no
     tool, DB, embedding or Notion code can run. Lifespan scopes pass through.
     """
 
@@ -383,7 +380,7 @@ def get_api_key() -> str:
 
 def build_http_app(api_key: str):
     """The streamable-HTTP ASGI app with the API-key gate in front of it."""
-    starlette_app = app.streamable_http_app()
+    starlette_app = app.streamable_http_app(host=HOST)
     starlette_app.add_middleware(ApiKeyMiddleware, api_key=api_key)
     return starlette_app
 
@@ -396,8 +393,8 @@ def main() -> None:  # pragma: no cover
 
     uvicorn.run(
         build_http_app(api_key),
-        host=app.settings.host,
-        port=app.settings.port,
+        host=HOST,
+        port=PORT,
         log_level=app.settings.log_level.lower(),
     )
 
