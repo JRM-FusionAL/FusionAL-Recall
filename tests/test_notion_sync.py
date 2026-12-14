@@ -268,6 +268,33 @@ class TestSyncFromNotion:
         assert sync_from_notion(db, self._engine(), client) == 1
         db.close()
 
+    def test_bad_page_does_not_abort_sync(self, tmp_path, caplog):
+        """One page that fails to map or embed must not drop the rest of the pull."""
+        import logging
+
+        from recall.db import RecallDB
+
+        db = RecallDB(tmp_path / "t.db")
+        engine = MagicMock()
+
+        def embed(text):
+            if "explode" in text:
+                raise RuntimeError("embed failed")
+            return b"\x00" * 16
+
+        engine.embed.side_effect = embed
+        client = MagicMock()
+        client.query_all_pages.return_value = [
+            _page(page_id="bad-page", title="explode please"),
+            _page(page_id="good-page", title="healthy page"),
+        ]
+        with caplog.at_level(logging.WARNING):
+            assert sync_from_notion(db, engine, client) == 1
+        assert db.get_issue_by_notion_page("good-page") is not None
+        assert db.get_issue_by_notion_page("bad-page") is None
+        assert "bad-page" in caplog.text
+        db.close()
+
 
 class TestRememberLocalFirst:
     def _setup(self, tmp_path, monkeypatch):
@@ -296,6 +323,7 @@ class TestRememberLocalFirst:
     def test_sync_pushes_pending_local_issue(self, tmp_path, monkeypatch):
         server = self._setup(tmp_path, monkeypatch)
         client = MagicMock()
+        client.find_page_by_si_id.return_value = None
         client.create_page.return_value = ("page-123", "2026-07-07T12:30:00.000Z")
         monkeypatch.setattr(server, "get_notion", lambda: client)
         result = server.remember(title="t", symptoms="s", root_cause="r", fix="f")
@@ -350,6 +378,26 @@ class TestStartupSync:
         client.query_all_pages.side_effect = NotionSyncError("down")
         monkeypatch.setattr(server, "get_notion", lambda: client)
         server._on_startup()  # must not raise
+        assert server.get_db().count() == 0
+
+    def test_startup_logs_sync_failure_and_continues(self, tmp_path, monkeypatch, caplog):
+        import logging
+
+        from recall import server
+
+        monkeypatch.setattr(server, "_db", None)
+        monkeypatch.setattr(server, "DB_PATH", str(tmp_path / "t.db"))
+        monkeypatch.setattr(server, "SOLVED_ISSUES_PATH", None)
+        monkeypatch.setattr(server, "get_engine", lambda: MagicMock())
+        monkeypatch.setattr(server, "get_notion", lambda: MagicMock())
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("page blew up")
+
+        monkeypatch.setattr("recall.notion_sync.sync_from_notion", boom)
+        with caplog.at_level(logging.WARNING):
+            server._on_startup()
+        assert "page blew up" in caplog.text
         assert server.get_db().count() == 0
 
 
@@ -517,6 +565,7 @@ class TestPullKeepsLocalIdentityAndFields:
         )
         before = db.get_issue_by_id("SI-400")
         client = MagicMock()
+        client.find_page_by_si_id.return_value = None
         client.create_page.return_value = (self.PAGE_ID, "2026-07-07T12:30:00.000Z")
         assert sync_to_notion(db, client) == 1
         client.query_all_pages.return_value = [
@@ -527,3 +576,76 @@ class TestPullKeepsLocalIdentityAndFields:
         for name in ("title", "source", "tags", "tier", "created_at", "verified_at"):
             assert getattr(after, name) == getattr(before, name)
         db.close()
+
+
+def test_find_page_by_si_id_matches_token_not_prefix():
+    """SI-001 must not bind to a page titled SI-0010."""
+    client = NotionClient("tok", "ds")
+    payload = {
+        "results": [
+            _page(page_id="p-long", title="SI-0010 — other"),
+            _page(
+                page_id="p-exact",
+                title="SI-001 — the one",
+                solution="Symptoms: a\nRoot cause: b\nFix: c\n\nRecall ID: SI-001",
+            ),
+        ],
+        "has_more": False,
+    }
+    with patch.object(client, "_query_once", return_value=payload) as query:
+        found = client.find_page_by_si_id("SI-001")
+    assert found == ("p-exact", "2026-07-07T12:30:00.000Z")
+    sent = query.call_args.args[0]
+    assert "SI-001" in str(sent["filter"])
+
+
+def test_failed_link_back_does_not_create_a_second_page(tmp_path, monkeypatch):
+    """A page created before link-back failed is reused on the next push."""
+    from recall import server
+    from recall.notion_sync import sync_to_notion
+
+    monkeypatch.setattr(server, "_db", None)
+    monkeypatch.setattr(server, "_engine", None)
+    monkeypatch.setattr(server, "_notion", None)
+    monkeypatch.setattr(server, "DB_PATH", str(tmp_path / "t.db"))
+    engine = MagicMock()
+    engine.embed.return_value = b"\x00" * 16
+    monkeypatch.setattr(server, "get_engine", lambda: engine)
+
+    created: dict[str, str] = {}
+
+    def create(props):
+        created["id"] = "page-existing"
+        return ("page-existing", "2026-07-08T00:00:00.000Z")
+
+    def find(si_id):
+        if created.get("id"):
+            return (created["id"], "2026-07-08T00:00:00.000Z")
+        return None
+
+    client = MagicMock()
+    client.create_page.side_effect = create
+    client.find_page_by_si_id.side_effect = find
+    result = server.remember(title="t", symptoms="s", root_cause="r", fix="f")
+    db = server.get_db()
+    real_link = db.link_notion_page
+    state = {"failed": False}
+
+    def flaky(si_id, page_id, edited_at=""):
+        if not state["failed"]:
+            state["failed"] = True
+            raise RuntimeError("link-back failed")
+        return real_link(si_id, page_id, edited_at)
+
+    db.link_notion_page = flaky
+    assert sync_to_notion(db, client) == 0
+    assert sync_to_notion(db, client) == 1
+    assert client.create_page.call_count == 1
+    props = client.create_page.call_args.args[0]
+    solution = props["Solution"]["rich_text"][0]["text"]["content"]
+    title = "".join(chunk["text"]["content"] for chunk in props["Issue"]["title"])
+    assert f"Recall ID: {result['si_id']}" in solution
+    assert result["si_id"] in title
+    stored = db.get_issue_by_id(result["si_id"])
+    assert stored.notion_page_id == "page-existing"
+    assert stored.notion_sync_pending is False

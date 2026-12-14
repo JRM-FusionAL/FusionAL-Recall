@@ -16,6 +16,11 @@ services:
       EMBEDDING_MODEL: "${EMBEDDING_MODEL:-all-MiniLM-L6-v2}"
       DEFAULT_TIER: "${DEFAULT_TIER:-personal}"
       SOLVED_ISSUES_PATH: "/kb/SOLVED-ISSUES.md"
+      # Fail fast at compose time. The process also exits if this is empty.
+      RECALL_API_KEY: ${RECALL_API_KEY:?required}
+      NOTION_TOKEN: ${NOTION_TOKEN:-}
+      NOTION_DATA_SOURCE_ID: ${NOTION_DATA_SOURCE_ID:-836a9fe2-738d-4fdf-90a5-4364e1b36f1f}
+      NOTION_SYNC_INTERVAL: ${NOTION_SYNC_INTERVAL:-3600}
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; s=socket.socket(); s.settimeout(3); s.connect(('localhost', 8107)); s.close()"]
       interval: 30s

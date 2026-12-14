@@ -134,19 +134,26 @@ entry = await client.call_tool(
 
 ### Docker
 
+`RECALL_API_KEY` is required. Pass a long random value that is already set in the shell; the process exits if it is missing. `NOTION_TOKEN` is optional — leave it unset to keep Notion sync off.
+
 ```bash
 docker build -t fusional-recall:latest .
 docker run -p 8107:8107 \
+  -e RECALL_API_KEY \
+  -e NOTION_TOKEN \
   -e SOLVED_ISSUES_PATH=/mnt/kb/05-RECALL/SOLVED-ISSUES.md \
   -v /path/to/kb:/mnt/kb \
+  -v recall-data:/data \
   fusional-recall:latest
 ```
 
 ### Docker Compose
 
+Compose refuses to start when `RECALL_API_KEY` is unset. `NOTION_TOKEN` is passed into the service and may be empty.
+
 ```bash
-docker-compose up -d
-# Recalls listens on localhost:8107
+docker compose up -d
+# Recall listens on localhost:8107
 # recall.db volume persists embeddings across restarts
 ```
 

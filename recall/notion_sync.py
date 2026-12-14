@@ -182,6 +182,31 @@ class NotionClient:
                 raise exc from None
         return data["id"], data.get("last_edited_time") or ""
 
+    def find_page_by_si_id(self, si_id: str) -> tuple[str, str] | None:
+        """Return ``(page_id, last_edited_time)`` when a page already stores this SI-ID.
+
+        Used before ``create_page`` so a push that created the page but failed
+        to record the link does not create a second page on retry.
+        """
+        data = self._query_once(
+            {
+                "page_size": 100,
+                "filter": {
+                    "or": [
+                        {"property": "Issue", "title": {"contains": si_id}},
+                        {
+                            "property": "Solution",
+                            "rich_text": {"contains": f"Recall ID: {si_id}"},
+                        },
+                    ]
+                },
+            }
+        )
+        for page in data.get("results", []):
+            if _page_stores_si_id(page, si_id):
+                return page["id"], page.get("last_edited_time") or ""
+        return None
+
 
 def _chunk_rich_text(content: str, limit: int = 2000) -> list[dict]:
     chunks = [content[i : i + limit] for i in range(0, len(content), limit)] or [""]
@@ -226,8 +251,31 @@ def _notion_title(issue: Issue) -> str:
     return issue.title if issue.si_id in issue.title else f"{issue.si_id} — {issue.title}"
 
 
-def _notion_solution(issue: Issue) -> str:
+def _comparison_solution(issue: Issue) -> str:
+    """Diagnosis body without the Recall ID marker, for unchanged-detection."""
     return f"Symptoms: {issue.symptoms}\nRoot cause: {issue.root_cause}\nFix: {issue.fix}"
+
+
+def _notion_solution(issue: Issue) -> str:
+    """Page body. The Recall ID line is how a retry finds this page after a lost link-back."""
+    return f"{_comparison_solution(issue)}\n\nRecall ID: {issue.si_id}"
+
+
+def _title_has_id(text: str, si_id: str) -> bool:
+    """True when si_id is a whole token. SI-001 must not match SI-0010."""
+    return re.search(
+        rf"(?<![A-Za-z0-9]){re.escape(si_id)}(?![A-Za-z0-9])",
+        text or "",
+    ) is not None
+
+
+def _page_stores_si_id(page: dict, si_id: str) -> bool:
+    props = page.get("properties", {})
+    title = _plain_text(props.get("Issue", {}).get("title", []))
+    solution = _plain_text(props.get("Solution", {}).get("rich_text", []))
+    if _title_has_id(title, si_id):
+        return True
+    return _title_has_id(solution, si_id) and f"Recall ID: {si_id}" in solution
 
 
 def _merge_with_local(remote: Issue, local: Issue) -> Issue:
@@ -257,12 +305,16 @@ def _merge_with_local(remote: Issue, local: Issue) -> Issue:
         keep["tags"] = local.tags
     # Some older pages carry provenance in a Solution footer, with no Project.
     footer = f"\n\nSource: {local.source}\nRecall ID: {local.si_id}"
+    recall_only = f"\n\nRecall ID: {local.si_id}"
     if remote.fix.endswith(footer):
         remote = remote.model_copy(update={"fix": remote.fix.removesuffix(footer).rstrip()})
         if remote.source == "General":
             keep["source"] = local.source
+    elif remote.fix.endswith(recall_only):
+        remote = remote.model_copy(update={"fix": remote.fix.removesuffix(recall_only).rstrip()})
     body = ("symptoms", "root_cause", "fix")
-    pushed_body = parse_solution(_notion_solution(local))
+    # Compare against the body without the Recall ID marker we add on push.
+    pushed_body = parse_solution(_comparison_solution(local))
     if all(getattr(remote, k) == pushed_body[k] for k in body):
         keep.update({k: getattr(local, k) for k in body})
     return remote.model_copy(update=keep)
@@ -278,11 +330,18 @@ def sync_to_notion(db: "RecallDB", client: NotionClient) -> int:
     pushed = 0
     for issue in db.unsynced_issues():
         try:
-            page_id, edited_at = client.create_page(
-                build_notion_properties(
-                    _notion_title(issue), _notion_solution(issue), issue.source, issue.tags
+            existing = client.find_page_by_si_id(issue.si_id)
+            if existing:
+                page_id, edited_at = existing
+            else:
+                page_id, edited_at = client.create_page(
+                    build_notion_properties(
+                        _notion_title(issue),
+                        _notion_solution(issue),
+                        issue.source,
+                        issue.tags,
+                    )
                 )
-            )
             # Stamping the edit time stops the next pull from re-reading this page.
             db.link_notion_page(issue.si_id, page_id, edited_at)
             pushed += 1
@@ -306,20 +365,27 @@ def sync_from_notion(db: "RecallDB", engine: "EmbeddingEngine", client: NotionCl
     state = db.notion_sync_state()
     changed = 0
     for page in pages:
-        page_id = page.get("id", "")
-        edited = page.get("last_edited_time") or ""
-        if page_id and edited and state.get(page_id) == edited:
-            continue
-        issue = map_page_to_issue(page)
-        if issue is None:
-            log.warning("notion sync: skipping page %s (no title)", page_id)
-            continue
-        local = db.get_issue_by_notion_page(page_id)
-        if local is not None:
-            issue.si_id = derive_si_id(page_id, issue.title, local.si_id)
-            issue = _merge_with_local(issue, local)
-        issue.embedding = engine.embed(f"{issue.title} {issue.symptoms} {issue.root_cause}")
-        db.insert_issue(issue)
-        changed += 1
+        page_id = page.get("id", "") if isinstance(page, dict) else "?"
+        try:
+            edited = page.get("last_edited_time") or ""
+            if page_id and edited and state.get(page_id) == edited:
+                continue
+            issue = map_page_to_issue(page)
+            if issue is None:
+                log.warning("notion sync: skipping page %s (no title)", page_id)
+                continue
+            local = db.get_issue_by_notion_page(page_id)
+            if local is not None:
+                issue.si_id = derive_si_id(page_id, issue.title, local.si_id)
+                issue = _merge_with_local(issue, local)
+            issue.embedding = engine.embed(
+                f"{issue.title} {issue.symptoms} {issue.root_cause}"
+            )
+            db.insert_issue(issue)
+            changed += 1
+        except Exception as exc:
+            log.warning(
+                "notion sync: skipping page %s after error: %s", page_id, exc
+            )
     log.info("notion sync: %d page(s) upserted, %d total in index", changed, db.count())
     return changed

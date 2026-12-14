@@ -203,3 +203,103 @@ class TestNotionColumns:
         assert db.get_issue_by_id("N-dddd4444") is None
         assert db.get_issue_by_id("SI-113") is not None
         db.close()
+
+
+def test_content_hash_migration_preserves_existing_rows(tmp_path):
+    """Adding the dedupe hash must not drop or rewrite an existing row."""
+    import sqlite3
+    from datetime import datetime, timezone
+
+    db_file = tmp_path / "old.db"
+    conn = sqlite3.connect(db_file)
+    conn.executescript(
+        """
+        CREATE TABLE issues (
+            si_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+            symptoms TEXT NOT NULL DEFAULT '', root_cause TEXT NOT NULL DEFAULT '',
+            fix TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
+            tags TEXT NOT NULL DEFAULT '', verified_at TEXT,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            tier TEXT NOT NULL DEFAULT 'personal', embedding BLOB
+        );
+        INSERT INTO issues (si_id, title, symptoms, root_cause, fix, source, tier)
+        VALUES ('SI-001', 'Legacy Title', 'sym', 'cause', 'the fix', 'notes', 'project');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = RecallDB(db_file)
+    raw = sqlite3.connect(db_file)
+    cols = [r[1] for r in raw.execute("PRAGMA table_info(issues)")]
+    assert "content_hash" in cols
+    row = raw.execute(
+        "SELECT si_id, title, symptoms, root_cause, fix, source, tier, content_hash "
+        "FROM issues WHERE si_id = 'SI-001'"
+    ).fetchone()
+    assert row[:7] == ("SI-001", "Legacy Title", "sym", "cause", "the fix", "notes", "project")
+    assert row[7]
+    raw.commit()
+    si_id, created = db.insert_allocated(
+        Issue(
+            si_id="pending",
+            title="  legacy   title ",
+            symptoms="SYM",
+            root_cause="Cause",
+            fix="a different fix must not create a second row",
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+    assert created is False
+    assert si_id == "SI-001"
+    assert db.count() == 1
+    still = raw.execute(
+        "SELECT title, symptoms, root_cause, fix FROM issues WHERE si_id = 'SI-001'"
+    ).fetchone()
+    assert still == ("Legacy Title", "sym", "cause", "the fix")
+    raw.close()
+    db.close()
+
+
+def test_allocated_insert_does_not_replace_on_id_collision(tmp_path, monkeypatch):
+    """A collided SI-ID must error instead of INSERT OR REPLACE overwriting the row."""
+    import sqlite3
+    from datetime import datetime, timezone
+
+    db = RecallDB(tmp_path / "collide.db")
+    now = datetime.now(timezone.utc)
+    db.insert_issue(
+        Issue(
+            si_id="SI-001",
+            title="original",
+            symptoms="s",
+            root_cause="r",
+            fix="f",
+            created_at=now,
+        )
+    )
+    monkeypatch.setattr(db, "_next_si_number", lambda: 1)
+    with pytest.raises(sqlite3.IntegrityError):
+        db.insert_allocated(
+            Issue(
+                si_id="pending",
+                title="overwrite",
+                symptoms="other",
+                root_cause="other",
+                fix="other",
+                created_at=now,
+            )
+        )
+    assert db.count() == 1
+    assert db.get_issue_by_id("SI-001").title == "original"
+    db.close()
+
+
+def test_db_file_opened_with_owner_only_permissions(tmp_path):
+    path = tmp_path / "recall.db"
+    path.touch()
+    path.chmod(0o644)
+    db = RecallDB(path)
+    mode = path.stat().st_mode & 0o777
+    db.close()
+    assert mode == 0o600
