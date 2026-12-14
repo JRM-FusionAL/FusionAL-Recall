@@ -115,15 +115,10 @@ def test_gitignore_covers_bak_files_and_databases():
 
 
 def test_no_bak_files_are_tracked():
+    """Only the git index matters. Ignored local backups such as recall.db.bak-* are allowed."""
     tracked = subprocess.check_output(
         ["git", "ls-files", "*.bak-*", "*bak-*"],
         cwd=ROOT,
         text=True,
     )
     assert tracked.strip() == ""
-    stray = [
-        p
-        for p in ROOT.rglob("*bak-*")
-        if ".venv" not in p.parts and ".git" not in p.parts
-    ]
-    assert stray == []
