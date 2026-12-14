@@ -7,12 +7,35 @@ files cannot be committed. They do not start a container.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _docker_compose_available() -> bool:
+    """True when the docker binary exists and the compose plugin answers."""
+    docker = shutil.which("docker")
+    if docker is None:
+        return False
+    try:
+        completed = subprocess.run(
+            [docker, "compose", "version"],
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return completed.returncode == 0
+
+
+requires_docker_compose = pytest.mark.skipif(
+    not _docker_compose_available(),
+    reason="docker compose is not available",
+)
 
 
 def test_stale_compose_override_is_gone():
@@ -28,6 +51,7 @@ def test_compose_file_requires_api_key_and_passes_notion_token():
     assert "NOTION_TOKEN" in text
 
 
+@requires_docker_compose
 def test_compose_config_fails_fast_without_api_key():
     env = os.environ.copy()
     env.pop("RECALL_API_KEY", None)
@@ -43,6 +67,7 @@ def test_compose_config_fails_fast_without_api_key():
     assert "RECALL_API_KEY" in combined
 
 
+@requires_docker_compose
 def test_compose_config_passes_api_key_and_notion_token():
     env = os.environ.copy()
     env["RECALL_API_KEY"] = "compose-test-key"
