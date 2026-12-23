@@ -13,7 +13,7 @@ charset-normalizer==3.5.3
 click==8.5.1
 coverage==7.17.5
 cryptography==50.0.2
-cyclopts==5.5.3
+cyclopts==5.8.0
 dnspython==2.9.2
 docstring-parser==0.18.0
 email-validator==2.4.0

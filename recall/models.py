@@ -7,6 +7,8 @@ from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+TierName = Literal["personal", "project", "public"]
+
 
 class Issue(BaseModel):
     """A solved issue entry in the recall registry."""
@@ -20,7 +22,7 @@ class Issue(BaseModel):
     tags: List[str] = Field(default_factory=list, description="Searchable labels")
     verified_at: Optional[str] = Field(None, description="YYYY-MM verification date")
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    tier: str = Field(default="personal", description="personal | project | public")
+    tier: TierName = Field(default="personal", description="personal | project | public")
     embedding: Optional[bytes] = Field(None, exclude=True, description="float32 vector blob")
     notion_page_id: Optional[str] = Field(None, description="Linked Notion page ID")
     notion_edited_at: Optional[str] = Field(None, description="Notion last_edited_time at last sync")
@@ -56,7 +58,8 @@ class QueryResult(BaseModel):
     source: str
     tags: List[str]
     similarity: float = Field(..., ge=0.0, le=1.0)
-    tier: str
+    tier: TierName
+    verified_at: Optional[str] = None
 
 
 class RememberResult(BaseModel):
@@ -65,7 +68,7 @@ class RememberResult(BaseModel):
     si_id: str
     title: str
     created_at: datetime
-    tier: str
+    tier: TierName
     message: str
 
     #: Notion mirror state at the moment remember() returned. "pending" is the
